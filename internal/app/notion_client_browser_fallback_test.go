@@ -256,17 +256,27 @@ func TestRunPromptBrowserFallbackUsesFullParentBudget(t *testing.T) {
 	}))
 	defer server.Close()
 
+	// The parent budget stays below browserFallbackTimeout so boundedTimeout has
+	// to hand the fallback whatever the parent has left instead of the default
+	// cap. It is generous in absolute terms because the assertion below reads the
+	// deadline the fallback actually received: racing a sleep against the budget
+	// made this test fail on loaded CI machines, where the preceding HTTP hop
+	// could eat a 120ms budget down to single-digit milliseconds.
+	const parentBudget = 30 * time.Second
+	const maxSetupCost = 5 * time.Second
+
 	client := newBrowserFallbackTestClient(server.URL)
+	var fallbackBudget time.Duration
+	var fallbackHadDeadline bool
 	client.browserRunInferenceFallback = func(ctx context.Context, payload map[string]any) (string, error) {
-		select {
-		case <-time.After(60 * time.Millisecond):
-		case <-ctx.Done():
-			return "", ctx.Err()
+		if deadline, ok := ctx.Deadline(); ok {
+			fallbackHadDeadline = true
+			fallbackBudget = time.Until(deadline)
 		}
 		return buildSuccessfulAgentInferenceNDJSON(t, browserMessageID, "budget-ok"), nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), parentBudget)
 	defer cancel()
 
 	result, err := client.RunPrompt(ctx, PromptRunRequest{
@@ -283,6 +293,12 @@ func TestRunPromptBrowserFallbackUsesFullParentBudget(t *testing.T) {
 	}
 	if result.MessageID != browserMessageID {
 		t.Fatalf("message id mismatch: got %q want %q", result.MessageID, browserMessageID)
+	}
+	if !fallbackHadDeadline {
+		t.Fatal("browser fallback ran without a deadline")
+	}
+	if fallbackBudget < parentBudget-maxSetupCost {
+		t.Fatalf("browser fallback budget was truncated: got %s, want at least %s", fallbackBudget, parentBudget-maxSetupCost)
 	}
 }
 
