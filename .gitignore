@@ -33,8 +33,9 @@ frontend/.next/
 frontend/out/
 *.tsbuildinfo
 
-# Local test sources stay out of git
+# Local test sources stay out of git, except the Go tests CI needs to run.
 *_test.go
+!internal/**/*_test.go
 *.test.ts
 *.test.tsx
 *.spec.ts
