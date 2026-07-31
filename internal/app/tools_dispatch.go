@@ -64,9 +64,12 @@ func prepareToolTurn(cfg AppConfig, rawMessages []any, toolsRaw any, functionsRa
 // prepareToolTurnFromResponsesInput is the /v1/responses counterpart. Tool
 // activity there lives in standalone input items, so the transcript is read with
 // the Responses reader before the shared validation and ledger logic runs.
-func prepareToolTurnFromResponsesInput(cfg AppConfig, rawInput any, toolsRaw any, choiceRaw any) (toolTurnContext, error) {
+func prepareToolTurnFromResponsesInput(cfg AppConfig, rawInput any, toolsRaw any, choiceRaw any, previousResponse map[string]any) (toolTurnContext, error) {
 	settings := cfg.Tools
-	transcript := buildToolTranscriptFromResponsesInput(rawInput)
+	transcript := mergeStoredResponseToolCalls(
+		buildToolTranscriptFromStoredResponse(previousResponse),
+		buildToolTranscriptFromResponsesInput(rawInput),
+	)
 	turn := toolTurnContext{
 		Enabled:      settings.Enabled,
 		Tools:        normalizeToolDefinitions(toolsRaw),

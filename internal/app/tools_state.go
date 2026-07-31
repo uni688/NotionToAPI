@@ -116,6 +116,91 @@ func buildToolTranscriptFromResponsesInput(rawInput any) []toolTranscriptMessage
 	return out
 }
 
+// buildToolTranscriptFromStoredResponse projects the function_call items of a
+// stored /v1/responses payload into transcript messages.
+//
+// A client continuing after a tool call sends previous_response_id plus
+// function_call_output items, and the matching function_call lives only in the
+// stored previous response. Without replaying it, validateToolConversation sees
+// a tool result with no pending call and rejects the request.
+//
+// Only function_call items are projected: the assistant's visible text already
+// reaches the prompt through serializeStoredResponsePrompt, so emitting it here
+// too would duplicate it.
+func buildToolTranscriptFromStoredResponse(previousResponse map[string]any) []toolTranscriptMessage {
+	items := sliceValue(previousResponse["output"])
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]toolTranscriptMessage, 0, 1)
+	calls := make([]any, 0, len(items))
+	for _, raw := range items {
+		item := mapValue(raw)
+		if item == nil || strings.TrimSpace(stringValue(item["type"])) != "function_call" {
+			continue
+		}
+		name := strings.TrimSpace(stringValue(item["name"]))
+		if name == "" {
+			continue
+		}
+		id := firstNonEmpty(
+			strings.TrimSpace(stringValue(item["call_id"])),
+			strings.TrimSpace(stringValue(item["id"])),
+		)
+		if id == "" {
+			continue
+		}
+		calls = append(calls, map[string]any{
+			"id":       id,
+			"type":     "function",
+			"function": map[string]any{"name": name, "arguments": stringValue(item["arguments"])},
+		})
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	return append(out, toolTranscriptMessage{Role: "assistant", ToolCalls: calls})
+}
+
+// mergeStoredResponseToolCalls prepends the previous response's function_call
+// items to the inbound transcript, skipping any call id the client already
+// replayed itself so the validator does not see a duplicate.
+func mergeStoredResponseToolCalls(previous []toolTranscriptMessage, inbound []toolTranscriptMessage) []toolTranscriptMessage {
+	if len(previous) == 0 {
+		return inbound
+	}
+	known := map[string]bool{}
+	for _, message := range inbound {
+		for _, raw := range message.ToolCalls {
+			if call := mapValue(raw); call != nil {
+				if id := strings.TrimSpace(stringValue(call["id"])); id != "" {
+					known[id] = true
+				}
+			}
+		}
+	}
+	merged := make([]toolTranscriptMessage, 0, len(previous)+len(inbound))
+	for _, message := range previous {
+		remaining := make([]any, 0, len(message.ToolCalls))
+		for _, raw := range message.ToolCalls {
+			call := mapValue(raw)
+			if call == nil {
+				continue
+			}
+			if known[strings.TrimSpace(stringValue(call["id"]))] {
+				continue
+			}
+			remaining = append(remaining, raw)
+		}
+		if len(remaining) == 0 {
+			continue
+		}
+		message.ToolCalls = remaining
+		merged = append(merged, message)
+	}
+	return append(merged, inbound...)
+}
+
 func toolTranscriptHasToolActivity(messages []toolTranscriptMessage) bool {
 	for _, message := range messages {
 		if len(message.ToolCalls) > 0 || message.Role == "tool" {

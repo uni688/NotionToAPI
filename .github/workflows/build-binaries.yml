@@ -72,6 +72,11 @@ jobs:
           else
             version="${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
           fi
+          # GITHUB_REF_NAME is "<pr>/merge" on pull_request and may contain
+          # slashes on any feature branch. The version becomes part of a
+          # directory and archive name, so a slash would nest the artifact one
+          # level deeper and the dist/*.zip upload glob would miss it.
+          version="${version//[^A-Za-z0-9._-]/-}"
           echo "value=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Build archive

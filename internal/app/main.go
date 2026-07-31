@@ -1987,7 +1987,7 @@ func (a *App) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if freshThreadMode && strings.TrimSpace(conversation.ID) == "" {
 		request.Prompt = buildFreshThreadReplayPromptFromStoredResponse(normalized.PreviousResponsePrompt, latestPrompt, normalized.Attachments, request.Prompt)
 	}
-	turn, err := prepareToolTurnFromResponsesInput(cfg, typed.Input, typed.Tools, typed.ToolChoice)
+	turn, err := prepareToolTurnFromResponsesInput(cfg, typed.Input, typed.Tools, typed.ToolChoice, previousResponse)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_tool_protocol")
 		return
@@ -2329,45 +2329,77 @@ func (a *App) writeChatCompletionLiveStreamWithTools(w http.ResponseWriter, r *h
 	result = applyInferenceResultOutputPolicy(result, request)
 	if toolGate != nil {
 		calls, pendingText := toolGate.Finalize(result.Text, turn.Choice)
-		if calls = turn.finalizeToolCalls(calls, "stream"); len(calls) > 0 {
-			// A tool call replaces the assistant answer for this turn. Emit the
-			// plan text only if nothing was streamed yet, so the client never sees
-			// a partial answer followed by an unrelated preamble.
-			summary := toolPlanSummary(calls)
-			if emittedVisibleText.Len() == 0 {
-				if err := emitContent(summary); err != nil {
+		calls = turn.finalizeToolCalls(calls, "stream")
+		if len(calls) > 0 {
+			// turn.Tools may include gateway-owned MCP tools, which the client
+			// never declared and cannot execute. Run the server-side loop first so
+			// only client-owned calls are ever streamed as tool_calls.
+			outcome, nextRequest, nextTurn, loopErr := a.continueToolTurnAfterCalls(r, request, turn, calls)
+			if loopErr != nil {
+				a.failConversation(conversationID, loopErr)
+				if !headersSent {
+					a.writeUpstreamError(w, loopErr)
 					return
 				}
-			}
-			if err := startStream(); err != nil {
+				_ = safeWriteData(map[string]any{
+					"error": map[string]any{
+						"message": loopErr.Error(),
+						"type":    "api_error",
+						"param":   nil,
+						"code":    "upstream_error",
+					},
+				})
+				safeWriteDone()
 				return
 			}
-			for index, call := range calls {
-				if err := safeWriteData(buildChatStreamChunk(completionID, created, modelID, []map[string]any{
-					buildToolCallStreamDeltaChoice(0, call, index),
-				}, nil)); err != nil {
+			request, turn = nextRequest, nextTurn
+			if outcome.HasCalls {
+				// A tool call replaces the assistant answer for this turn. Emit the
+				// plan text only if nothing was streamed yet, so the client never sees
+				// a partial answer followed by an unrelated preamble.
+				summary := toolPlanSummary(outcome.Calls)
+				if emittedVisibleText.Len() == 0 {
+					if err := emitContent(summary); err != nil {
+						return
+					}
+				}
+				if err := startStream(); err != nil {
 					return
 				}
-			}
-			toolResult := result
-			toolResult.Text = summary
-			a.completeConversation(conversationID, toolResult)
-			a.persistConversationSession(conversationID, request, toolResult)
-			finalUsage := map[string]any{}
-			if includeUsage {
-				finalUsage = buildUsage(request.Prompt, summary, "")
-			}
-			_ = safeWriteData(buildChatStreamChunk(completionID, created, modelID, []map[string]any{
-				buildChatStreamFinishChoice(0, "tool_calls"),
-			}, finalUsage))
-			safeWriteDone()
-			return
-		}
-		// No tool call materialized, so the buffered remainder is ordinary text.
-		result.Text = stripToolCallMarkup(result.Text, turn.Tools)
-		if pendingText != "" {
-			if err := emitStreamText(pendingText); err != nil {
+				for index, call := range outcome.Calls {
+					if err := safeWriteData(buildChatStreamChunk(completionID, created, modelID, []map[string]any{
+						buildToolCallStreamDeltaChoice(0, call, index),
+					}, nil)); err != nil {
+						return
+					}
+				}
+				toolResult := result
+				toolResult.Text = summary
+				a.completeConversation(conversationID, toolResult)
+				a.persistConversationSession(conversationID, request, toolResult)
+				finalUsage := map[string]any{}
+				if includeUsage {
+					finalUsage = buildUsage(request.Prompt, summary, "")
+				}
+				_ = safeWriteData(buildChatStreamChunk(completionID, created, modelID, []map[string]any{
+					buildChatStreamFinishChoice(0, "tool_calls"),
+				}, finalUsage))
+				safeWriteDone()
 				return
+			}
+			// Every call was gateway-owned, so the loop already produced the real
+			// answer. Fall through and stream it as ordinary text.
+			if strings.TrimSpace(outcome.Result.Text) != "" {
+				result = outcome.Result
+			}
+			result.Text = stripToolCallMarkup(result.Text, turn.Tools)
+		} else {
+			// No tool call materialized, so the buffered remainder is ordinary text.
+			result.Text = stripToolCallMarkup(result.Text, turn.Tools)
+			if pendingText != "" {
+				if err := emitStreamText(pendingText); err != nil {
+					return
+				}
 			}
 		}
 	}
@@ -2621,29 +2653,55 @@ func (a *App) writeResponsesLiveStreamWithTools(w http.ResponseWriter, r *http.R
 	result = applyInferenceResultOutputPolicy(result, request)
 	if toolGate != nil {
 		calls, pendingText := toolGate.Finalize(result.Text, turn.Choice)
-		if calls = turn.finalizeToolCalls(calls, "stream"); len(calls) > 0 {
-			a.finishResponsesStreamWithToolCalls(responsesToolStreamContext{
-				emit:            safeWriteEvent,
-				done:            safeWriteDone,
-				emitText:        emitTextDelta,
-				alreadyEmitted:  emittedVisibleText.Len() > 0,
-				responseID:      responseID,
-				outputItemID:    outputItemID,
-				modelID:         modelID,
-				createdAt:       createdAt,
-				conversationID:  conversationID,
-				request:         request,
-				calls:           calls,
-				reasoningClosed: &reasoningPhaseDone,
-				reasoningText:   emittedReasoning.String(),
-			})
-			return
-		}
-		// No call materialized, so the buffered remainder is ordinary text.
-		result.Text = stripToolCallMarkup(result.Text, turn.Tools)
-		if pendingText != "" {
-			if err := emitStreamText(pendingText); err != nil {
+		calls = turn.finalizeToolCalls(calls, "stream")
+		if len(calls) > 0 {
+			// turn.Tools may include gateway-owned MCP tools, which the client never
+			// declared and cannot execute. Run the server-side loop first so only
+			// client-owned calls are ever streamed as function_call items.
+			outcome, nextRequest, nextTurn, loopErr := a.continueToolTurnAfterCalls(r, request, turn, calls)
+			if loopErr != nil {
+				a.failConversation(conversationID, loopErr)
+				if !headersSent {
+					a.writeUpstreamError(w, loopErr)
+					return
+				}
+				failedResponse := buildResponsesFailedObject(responseID, modelID, createdAt, loopErr.Error())
+				_ = safeWriteEvent("response.failed", buildResponsesFailedEvent(failedResponse))
+				safeWriteDone()
 				return
+			}
+			request, turn = nextRequest, nextTurn
+			if outcome.HasCalls {
+				a.finishResponsesStreamWithToolCalls(responsesToolStreamContext{
+					emit:            safeWriteEvent,
+					done:            safeWriteDone,
+					emitText:        emitTextDelta,
+					alreadyEmitted:  emittedVisibleText.Len() > 0,
+					responseID:      responseID,
+					outputItemID:    outputItemID,
+					modelID:         modelID,
+					createdAt:       createdAt,
+					conversationID:  conversationID,
+					request:         request,
+					calls:           outcome.Calls,
+					reasoningClosed: &reasoningPhaseDone,
+					reasoningText:   emittedReasoning.String(),
+				})
+				return
+			}
+			// Every call was gateway-owned, so the loop already produced the real
+			// answer. Fall through and stream it as ordinary text.
+			if strings.TrimSpace(outcome.Result.Text) != "" {
+				result = outcome.Result
+			}
+			result.Text = stripToolCallMarkup(result.Text, turn.Tools)
+		} else {
+			// No call materialized, so the buffered remainder is ordinary text.
+			result.Text = stripToolCallMarkup(result.Text, turn.Tools)
+			if pendingText != "" {
+				if err := emitStreamText(pendingText); err != nil {
+					return
+				}
 			}
 		}
 	}
